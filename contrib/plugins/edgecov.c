@@ -1,21 +1,25 @@
 /*
- * edgecov - QEMU TCG plugin that records the set of control-flow edges
- *           taken during execution and dumps them to a file at exit.
+ * edgecov - QEMU TCG plugin that records taken control-flow edges into
+ *           an AFL++-style lossy hash map and dumps it to a file at exit.
  *
- * An edge is the pair (branch_pc, dest_pc), where branch_pc is the
- * vaddr of the last instruction of the source translation block (the
- * branch site, matching symqemu's path-constraint site_id) and dest_pc
- * is the vaddr of the first instruction of the destination TB.
+ * Mechanism (per TB, in execution order):
+ *   1. Callback: idx = (prev_pc ^ (cur_tb_start >> 2)) & (map_size - 1);
+ *                edgemap[idx] = 1;
+ *   2. Inline STORE_U64: prev_pc <- this TB's branch_pc (vaddr of last
+ *      instruction of the TB).
  *
- * Output format (default, text):
- *   one edge per line, "0x<from>,0x<to>\n"
- * Output format (binary=true):
- *   8-byte magic "QEDGE001", then uint64_t count, then count *
- *   {uint64_t from, uint64_t to} records, all little-endian-as-host.
+ * prev_pc is a per-vCPU scoreboard u64 so no locking is needed for it.
+ * edgemap is shared across vCPUs but every store writes the constant 1,
+ * so concurrent updates are safe without atomics: a torn byte write of
+ * 1 is still 1.
  *
  * Plugin args:
- *   filename=<path>   output path (default: edges.txt)
- *   binary=on|off     write binary format (default: off)
+ *   filename=<path>   output path (default: edgemap.bin)
+ *   bits=<n>          log2 of map size; map = 1<<n bytes (default: 16)
+ *   range=LO-HI       only instrument TBs whose start vaddr is in
+ *                     [LO, HI) (half-open). Skips registering both the
+ *                     callback and the inline STORE, so excluded code
+ *                     runs at zero plugin overhead.
  *
  * License: GNU GPL, version 2 or later.
  */
@@ -31,92 +35,25 @@
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
-typedef struct {
-    uint64_t from;
-    uint64_t to;
-} Edge;
+static struct qemu_plugin_scoreboard *prev_pc_sb;
+static qemu_plugin_u64 prev_pc;
 
-typedef struct {
-    uint64_t tb_start;
-    uint64_t last_insn_pc;
-} TBInfo;
+static uint8_t *edgemap;
+static uint64_t map_size;
+static uint64_t map_mask;
 
-typedef struct {
-    uint64_t last_branch_pc;
-    bool has_prev;
-} CPUEdgeState;
+static const char *out_file = "edgemap.bin";
 
-static GHashTable *edges;
-static GMutex edges_lock;
+static bool range_set;
+static uint64_t range_lo;
+static uint64_t range_hi;
 
-static GArray *cpu_states;
-static GRWLock cpu_states_lock;
-
-static GPtrArray *tb_infos;
-static GMutex tb_infos_lock;
-
-static const char *out_file = "edges.txt";
-static bool binary_format;
-
-static guint edge_hash(gconstpointer key)
+static void tb_exec_record(unsigned int cpu_index, void *udata)
 {
-    const Edge *e = key;
-    uint64_t h = e->from * 0x9E3779B97F4A7C15ULL ^ e->to;
-    h ^= h >> 33;
-    h *= 0xC4CEB9FE1A85EC53ULL;
-    h ^= h >> 33;
-    return (guint)h;
-}
-
-static gboolean edge_equal(gconstpointer a, gconstpointer b)
-{
-    const Edge *ea = a;
-    const Edge *eb = b;
-    return ea->from == eb->from && ea->to == eb->to;
-}
-
-static CPUEdgeState *get_cpu_state(unsigned int cpu_index)
-{
-    CPUEdgeState *s;
-    g_rw_lock_reader_lock(&cpu_states_lock);
-    s = &g_array_index(cpu_states, CPUEdgeState, cpu_index);
-    g_rw_lock_reader_unlock(&cpu_states_lock);
-    return s;
-}
-
-static void vcpu_init(qemu_plugin_id_t id, unsigned int vcpu_index)
-{
-    CPUEdgeState *s;
-
-    g_rw_lock_writer_lock(&cpu_states_lock);
-    if (vcpu_index >= cpu_states->len) {
-        g_array_set_size(cpu_states, vcpu_index + 1);
-    }
-    g_rw_lock_writer_unlock(&cpu_states_lock);
-
-    s = get_cpu_state(vcpu_index);
-    s->has_prev = false;
-    s->last_branch_pc = 0;
-}
-
-static void vcpu_tb_exec(unsigned int cpu_index, void *udata)
-{
-    TBInfo *tb_info = udata;
-    CPUEdgeState *cpu = get_cpu_state(cpu_index);
-
-    if (cpu->has_prev) {
-        Edge probe = { cpu->last_branch_pc, tb_info->tb_start };
-        g_mutex_lock(&edges_lock);
-        if (!g_hash_table_contains(edges, &probe)) {
-            Edge *e = g_new(Edge, 1);
-            *e = probe;
-            g_hash_table_add(edges, e);
-        }
-        g_mutex_unlock(&edges_lock);
-    }
-
-    cpu->last_branch_pc = tb_info->last_insn_pc;
-    cpu->has_prev = true;
+    uint64_t cur_tb_start = (uint64_t)(uintptr_t)udata;
+    uint64_t src = qemu_plugin_u64_get(prev_pc, cpu_index);
+    uint64_t idx = (src ^ (cur_tb_start >> 2)) & map_mask;
+    edgemap[idx] = 1;
 }
 
 static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
@@ -126,86 +63,108 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         return;
     }
 
-    TBInfo *info = g_new0(TBInfo, 1);
-    info->tb_start = qemu_plugin_tb_vaddr(tb);
-    info->last_insn_pc =
+    uint64_t tb_start = qemu_plugin_tb_vaddr(tb);
+
+    if (range_set && (tb_start < range_lo || tb_start >= range_hi)) {
+        return;
+    }
+
+    uint64_t branch_pc =
         qemu_plugin_insn_vaddr(qemu_plugin_tb_get_insn(tb, n - 1));
 
-    g_mutex_lock(&tb_infos_lock);
-    g_ptr_array_add(tb_infos, info);
-    g_mutex_unlock(&tb_infos_lock);
-
-    qemu_plugin_register_vcpu_tb_exec_cb(tb, vcpu_tb_exec,
+    /*
+     * Order matters. Both fire at TB entry, in registration order:
+     *   - First the callback reads prev_pc (= previous TB's branch_pc)
+     *     and marks the edge into this TB's start.
+     *   - Then the inline STORE overwrites prev_pc with this TB's
+     *     branch_pc, ready for the next TB.
+     */
+    qemu_plugin_register_vcpu_tb_exec_cb(tb, tb_exec_record,
                                          QEMU_PLUGIN_CB_NO_REGS,
-                                         info);
+                                         (void *)(uintptr_t)tb_start);
+    qemu_plugin_register_vcpu_tb_exec_inline_per_vcpu(
+        tb, QEMU_PLUGIN_INLINE_STORE_U64, prev_pc, branch_pc);
 }
 
 static void plugin_exit(qemu_plugin_id_t id, void *p)
 {
-    FILE *fp = fopen(out_file, binary_format ? "wb" : "w");
+    FILE *fp = fopen(out_file, "wb");
     if (!fp) {
         fprintf(stderr, "edgecov: failed to open %s\n", out_file);
-        return;
-    }
-
-    g_mutex_lock(&edges_lock);
-
-    GHashTableIter iter;
-    gpointer key;
-    g_hash_table_iter_init(&iter, edges);
-
-    if (binary_format) {
-        const char magic[8] = { 'Q', 'E', 'D', 'G', 'E', '0', '0', '1' };
-        uint64_t count = g_hash_table_size(edges);
-        fwrite(magic, 1, sizeof(magic), fp);
-        fwrite(&count, sizeof(count), 1, fp);
-        while (g_hash_table_iter_next(&iter, &key, NULL)) {
-            const Edge *e = key;
-            fwrite(e, sizeof(*e), 1, fp);
-        }
     } else {
-        while (g_hash_table_iter_next(&iter, &key, NULL)) {
-            const Edge *e = key;
-            fprintf(fp, "0x%" PRIx64 ",0x%" PRIx64 "\n", e->from, e->to);
-        }
+        fwrite(edgemap, 1, map_size, fp);
+        fclose(fp);
     }
 
-    g_mutex_unlock(&edges_lock);
-    fclose(fp);
-
-    g_hash_table_destroy(edges);
-    g_ptr_array_free(tb_infos, true);
-    g_array_free(cpu_states, true);
+    qemu_plugin_scoreboard_free(prev_pc_sb);
+    g_free(edgemap);
 }
 
 QEMU_PLUGIN_EXPORT int
 qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
                     int argc, char **argv)
 {
+    unsigned int bits = 16;
+
     for (int i = 0; i < argc; i++) {
         g_auto(GStrv) tokens = g_strsplit(argv[i], "=", 2);
         if (g_strcmp0(tokens[0], "filename") == 0) {
             out_file = g_strdup(tokens[1]);
-        } else if (g_strcmp0(tokens[0], "binary") == 0) {
-            if (!qemu_plugin_bool_parse(tokens[0], tokens[1],
-                                        &binary_format)) {
-                fprintf(stderr, "edgecov: invalid bool for binary: %s\n",
+        } else if (g_strcmp0(tokens[0], "bits") == 0) {
+            char *end = NULL;
+            unsigned long v = g_ascii_strtoull(tokens[1], &end, 0);
+            if (!end || *end != '\0' || v < 1 || v > 32) {
+                fprintf(stderr,
+                        "edgecov: bits must be in [1, 32], got %s\n",
                         tokens[1]);
                 return -1;
             }
+            bits = (unsigned int)v;
+        } else if (g_strcmp0(tokens[0], "range") == 0) {
+            if (!tokens[1] || !*tokens[1]) {
+                fprintf(stderr, "edgecov: range= requires LO-HI\n");
+                return -1;
+            }
+            g_auto(GStrv) bounds = g_strsplit(tokens[1], "-", 2);
+            if (!bounds[0] || !bounds[1] || bounds[2]) {
+                fprintf(stderr,
+                        "edgecov: range must be LO-HI, got %s\n",
+                        tokens[1]);
+                return -1;
+            }
+            char *end = NULL;
+            range_lo = g_ascii_strtoull(bounds[0], &end, 0);
+            if (!end || *end != '\0') {
+                fprintf(stderr,
+                        "edgecov: cannot parse range LO=\"%s\"\n", bounds[0]);
+                return -1;
+            }
+            range_hi = g_ascii_strtoull(bounds[1], &end, 0);
+            if (!end || *end != '\0') {
+                fprintf(stderr,
+                        "edgecov: cannot parse range HI=\"%s\"\n", bounds[1]);
+                return -1;
+            }
+            if (range_lo >= range_hi) {
+                fprintf(stderr,
+                        "edgecov: range LO (0x%" PRIx64 ") must be < HI "
+                        "(0x%" PRIx64 ")\n", range_lo, range_hi);
+                return -1;
+            }
+            range_set = true;
         } else {
             fprintf(stderr, "edgecov: unknown option %s\n", argv[i]);
             return -1;
         }
     }
 
-    edges = g_hash_table_new_full(edge_hash, edge_equal, g_free, NULL);
-    tb_infos = g_ptr_array_new_with_free_func(g_free);
-    cpu_states = g_array_sized_new(true, true, sizeof(CPUEdgeState),
-                                   info->system_emulation ?
-                                       info->system.max_vcpus : 1);
+    map_size = 1ULL << bits;
+    map_mask = map_size - 1;
+    edgemap = g_malloc0(map_size);
 
-    qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
+    prev_pc_sb = qemu_plugin_scoreboard_new(sizeof(uint64_t));
+    prev_pc = qemu_plugin_scoreboard_u64(prev_pc_sb);
+
     qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans);
     qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);
 

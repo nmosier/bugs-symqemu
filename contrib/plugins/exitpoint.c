@@ -20,13 +20,11 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 static uint64_t exit_addr;
+static unsigned int registered_count;
 
 static void exitpoint_hit(unsigned int cpu_index, void *udata)
 {
-    char *msg = g_strdup_printf("exitpoint: 0x%" PRIx64 " reached, exiting\n",
-                                exit_addr);
-    qemu_plugin_outs(msg);
-    g_free(msg);
+    fprintf(stderr, "exitpoint: 0x%" PRIx64 " reached, exiting\n", exit_addr);
     exit(0);
 }
 
@@ -39,7 +37,25 @@ static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
             qemu_plugin_register_vcpu_insn_exec_cb(insn, exitpoint_hit,
                                                    QEMU_PLUGIN_CB_NO_REGS,
                                                    NULL);
+            registered_count++;
         }
+    }
+}
+
+static void plugin_exit(qemu_plugin_id_t id, void *p)
+{
+    if (registered_count == 0) {
+        fprintf(stderr,
+                "exitpoint: WARNING addr 0x%" PRIx64 " never seen during "
+                "translation. Likely causes: (1) PIE/ASLR offset not "
+                "applied (run with QEMU_MAPS=1 to find the load base), "
+                "(2) wrong instruction boundary, (3) code never reached.\n",
+                exit_addr);
+    } else {
+        fprintf(stderr,
+                "exitpoint: addr 0x%" PRIx64 " was instrumented in %u "
+                "TB translation(s) but never executed.\n",
+                exit_addr, registered_count);
     }
 }
 
@@ -75,6 +91,9 @@ qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
         return -1;
     }
 
+    fprintf(stderr, "exitpoint: armed at 0x%" PRIx64 "\n", exit_addr);
+
     qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans);
+    qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);
     return 0;
 }
