@@ -296,11 +296,15 @@ static void *sym_load_guest_internal(CPUArchState *env,
                                      uint64_t load_length, uint8_t result_length,
                                      target_ulong mmu_idx)
 {
-    /* Try an alternative address */
+    /* Try an alternative address.
+     * addr_expr's width is whatever the TCG instrumentation produced for the
+     * address temp (e.g. 64 bits even on 32-bit guests, because preserve_addr
+     * zero-extends i32 addresses to i64). Match the constant to that width. */
     if (addr_expr != NULL)
         _sym_push_path_constraint(
             _sym_build_equal(
-                addr_expr, _sym_build_integer(addr, sizeof(addr) * 8)),
+                addr_expr,
+                _sym_build_integer(addr, _sym_bits_helper(addr_expr))),
             true, get_pc(env));
 
     void *host_addr = tlb_vaddr_to_host(env, addr, MMU_DATA_LOAD, mmu_idx);
@@ -331,11 +335,12 @@ static void sym_store_guest_internal(CPUArchState *env,
                                      uint64_t addr, void *addr_expr,
                                      uint64_t length, target_ulong mmu_idx)
 {
-    /* Try an alternative address */
+    /* See sym_load_guest_internal — addr_expr can be wider than target_ulong. */
     if (addr_expr != NULL)
         _sym_push_path_constraint(
             _sym_build_equal(
-                addr_expr, _sym_build_integer(addr, sizeof(addr) * 8)),
+                addr_expr,
+                _sym_build_integer(addr, _sym_bits_helper(addr_expr))),
             true, get_pc(env));
 
     void *host_addr = tlb_vaddr_to_host(env, addr, MMU_DATA_STORE, mmu_idx);
@@ -604,21 +609,13 @@ static void *sym_movcond_internal(CPUArchState *env,
         return NULL;
     }
 
-    if (c1_expr == NULL) {
-        c1_expr = _sym_build_integer(c1, _sym_bits_helper(c2_expr));
-    }
-
-    if (c2_expr == NULL) {
-        c2_expr = _sym_build_integer(c2, _sym_bits_helper(c1_expr));
-    }
-
-    if (v1_expr == NULL) {
-        v1_expr = _sym_build_integer(v1, _sym_bits_helper(c1_expr));
-    }
-
-    if (v2_expr == NULL) {
-        v2_expr = _sym_build_integer(v2, _sym_bits_helper(c1_expr));
-    }
+    /* All operands have the same width (result_bits). Don't try to read it from
+     * a sibling expression — any of c1/c2 may be NULL when only v1 or v2 is
+     * symbolic. */
+    if (c1_expr == NULL) c1_expr = _sym_build_integer(c1, result_bits);
+    if (c2_expr == NULL) c2_expr = _sym_build_integer(c2, result_bits);
+    if (v1_expr == NULL) v1_expr = _sym_build_integer(v1, result_bits);
+    if (v2_expr == NULL) v2_expr = _sym_build_integer(v2, result_bits);
 
     assert(_sym_bits_helper(c1_expr) == result_bits);
     assert(_sym_bits_helper(c2_expr) == result_bits);

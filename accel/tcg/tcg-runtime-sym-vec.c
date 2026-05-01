@@ -199,8 +199,10 @@ build_expression_for_vector_int32_op(
     g_assert(_sym_bits_helper(arg1_symbolic) == vector_size);
     g_assert(_sym_bits_helper(arg2_symbolic) == 32);
 
-    if (element_size != 32) {
+    if (element_size > 32) {
         arg2_symbolic = _sym_build_zext(arg2_symbolic, element_size - 32);
+    } else if (element_size < 32) {
+        arg2_symbolic = _sym_build_trunc(arg2_symbolic, element_size);
     }
 
     split_expression(arg1_symbolic, element_count, element_size, arg1_elts);
