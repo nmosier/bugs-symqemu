@@ -1,0 +1,80 @@
+/*
+ * exitpoint - QEMU TCG plugin that exits the guest program when a
+ *             specific instruction address is reached.
+ *
+ * Plugin args:
+ *   addr=<vaddr>   instruction vaddr at which to exit (required;
+ *                  0x-prefixed hex accepted)
+ *
+ * License: GNU GPL, version 2 or later.
+ */
+
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include <glib.h>
+#include <qemu-plugin.h>
+
+QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
+
+static uint64_t exit_addr;
+
+static void exitpoint_hit(unsigned int cpu_index, void *udata)
+{
+    char *msg = g_strdup_printf("exitpoint: 0x%" PRIx64 " reached, exiting\n",
+                                exit_addr);
+    qemu_plugin_outs(msg);
+    g_free(msg);
+    exit(0);
+}
+
+static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
+{
+    size_t n = qemu_plugin_tb_n_insns(tb);
+    for (size_t i = 0; i < n; i++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+        if (qemu_plugin_insn_vaddr(insn) == exit_addr) {
+            qemu_plugin_register_vcpu_insn_exec_cb(insn, exitpoint_hit,
+                                                   QEMU_PLUGIN_CB_NO_REGS,
+                                                   NULL);
+        }
+    }
+}
+
+QEMU_PLUGIN_EXPORT int
+qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info,
+                    int argc, char **argv)
+{
+    bool have_addr = false;
+
+    for (int i = 0; i < argc; i++) {
+        g_auto(GStrv) tokens = g_strsplit(argv[i], "=", 2);
+        if (g_strcmp0(tokens[0], "addr") == 0) {
+            if (!tokens[1] || !*tokens[1]) {
+                fprintf(stderr, "exitpoint: addr= requires a value\n");
+                return -1;
+            }
+            char *end = NULL;
+            exit_addr = g_ascii_strtoull(tokens[1], &end, 0);
+            if (!end || *end != '\0') {
+                fprintf(stderr,
+                        "exitpoint: cannot parse addr=\"%s\"\n", tokens[1]);
+                return -1;
+            }
+            have_addr = true;
+        } else {
+            fprintf(stderr, "exitpoint: unknown option %s\n", argv[i]);
+            return -1;
+        }
+    }
+
+    if (!have_addr) {
+        fprintf(stderr, "exitpoint: 'addr' argument is required\n");
+        return -1;
+    }
+
+    qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans);
+    return 0;
+}
