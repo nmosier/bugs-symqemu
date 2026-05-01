@@ -176,6 +176,13 @@ static inline int regpairs_aligned(CPUArchState *cpu_env, int num) { return 0; }
  */
 void preexit_cleanup(CPUArchState *env, int code);
 
+/**
+ * dump_qemu_maps: write the guest's /proc/self/maps view to a fd.
+ *
+ * Same format as the guest sees when reading /proc/self/maps.
+ */
+void dump_qemu_maps(CPUArchState *env, int fd);
+
 /*
  * Include target-specific struct and function definitions;
  * they may need access to the target-independent structures
