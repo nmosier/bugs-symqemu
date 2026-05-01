@@ -29,6 +29,15 @@ extern void __gcov_dump(void);
 
 void preexit_cleanup(CPUArchState *env, int code)
 {
+        static bool maps_printed;
+        const char *maps_env = getenv("QEMU_MAPS");
+        if (maps_env && *maps_env && !maps_printed) {
+            maps_printed = true;
+            dprintf(STDERR_FILENO,
+                    "[QEMU_MAPS] guest memory map at exit (pid %d):\n",
+                    getpid());
+            dump_qemu_maps(env, STDERR_FILENO);
+        }
 #ifdef CONFIG_GCOV
         __gcov_dump();
 #endif

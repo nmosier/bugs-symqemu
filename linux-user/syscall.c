@@ -8148,6 +8148,11 @@ static int open_self_maps(CPUArchState *cpu_env, int fd)
     return open_self_maps_1(cpu_env, fd, false);
 }
 
+void dump_qemu_maps(CPUArchState *cpu_env, int fd)
+{
+    open_self_maps_1(cpu_env, fd, false);
+}
+
 static int open_self_smaps(CPUArchState *cpu_env, int fd)
 {
     return open_self_maps_1(cpu_env, fd, true);
