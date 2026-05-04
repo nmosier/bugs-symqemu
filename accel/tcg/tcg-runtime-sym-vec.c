@@ -101,10 +101,12 @@ static void *build_expression_for_vector_vector_op(
     g_assert(vector_size % element_size == 0);
     uint64_t element_count = vector_size / element_size;
 
-    static void** arg1_elts      = NULL;
-    static void** arg2_elts      = NULL;
+    /* Thread-local: each guest thread runs on its own host pthread, so
+     * sharing these scratch buffers across threads would race on g_realloc. */
+    static __thread void** arg1_elts      = NULL;
+    static __thread void** arg2_elts      = NULL;
 
-    static uint64_t arg_len = 0;
+    static __thread uint64_t arg_len = 0;
 
     uint64_t arg_len_required = element_count * sizeof(void*);
     if (arg_len < arg_len_required) {
@@ -168,10 +170,12 @@ build_expression_for_vector_int32_op(
     g_assert(vector_size % element_size == 0);
     uint64_t element_count = vector_size / element_size;
 
-    static void** arg1_elts      = NULL;
-    static void** arg2_elts      = NULL;
+    /* Thread-local: each guest thread runs on its own host pthread, so
+     * sharing these scratch buffers across threads would race on g_realloc. */
+    static __thread void** arg1_elts      = NULL;
+    static __thread void** arg2_elts      = NULL;
 
-    static uint64_t arg_len = 0;
+    static __thread uint64_t arg_len = 0;
 
     uint64_t arg_len_required = element_count * sizeof(void*);
     if (arg_len < arg_len_required) {
@@ -423,10 +427,12 @@ void *HELPER(sym_cmp_vec)(
     g_assert(vector_size % element_size == 0);
     uint64_t element_count = vector_size / element_size;
 
-    static void** arg1_elts      = NULL;
-    static void** arg2_elts      = NULL;
+    /* Thread-local: each guest thread runs on its own host pthread, so
+     * sharing these scratch buffers across threads would race on g_realloc. */
+    static __thread void** arg1_elts      = NULL;
+    static __thread void** arg2_elts      = NULL;
 
-    static uint64_t arg_len = 0;
+    static __thread uint64_t arg_len = 0;
 
     uint64_t arg_len_required = element_count * sizeof(void*);
     if (arg_len < arg_len_required) {
@@ -516,15 +522,16 @@ void *HELPER(sym_ternary_vec)(
     g_assert(vector_size % element_size == 0);
     uint64_t element_count = vector_size / element_size;
 
-    static void** arg1_elts      = NULL;
-    static void** arg2_elts      = NULL;
+    /* Thread-local: see comment in build_expression_for_vector_vector_op. */
+    static __thread void** arg1_elts      = NULL;
+    static __thread void** arg2_elts      = NULL;
 
     /* For each element, the condition of the ternary was true iff the element of the result is equal to the element
      * of arg1. */
-    static int* concrete_condition_was_true = NULL;
+    static __thread int* concrete_condition_was_true = NULL;
 
-    static uint64_t arg_len = 0;
-    static uint64_t concrete_condition_len = 0;
+    static __thread uint64_t arg_len = 0;
+    static __thread uint64_t concrete_condition_len = 0;
 
     uint64_t arg_len_required = element_count * sizeof(void*);
     if (arg_len < arg_len_required) {
