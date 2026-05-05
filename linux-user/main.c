@@ -745,6 +745,14 @@ int main(int argc, char **argv, char **envp)
     /* Initialize the symbolic backend */
     _sym_initialize();
 
+    /* Wire up deferred SymCC GC. Lives in accel/tcg/tcg-runtime-sym-gc.c so
+     * tcg-runtime-sym.c.o (also linked by the unit test) doesn't pull
+     * cpu-common.c.o → main.c.o into its symbol closure. */
+    {
+        extern void sym_gc_init(void);
+        sym_gc_init();
+    }
+
     /* Zero out regs */
     memset(regs, 0, sizeof(struct target_pt_regs));
 

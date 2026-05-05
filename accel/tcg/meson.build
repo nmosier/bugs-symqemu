@@ -11,6 +11,7 @@ tcg_specific_ss.add(files(
   'tcg-runtime-sym.c',
   'tcg-runtime-sym-vec.c',
   'tcg-runtime-sym-common.c',
+  'tcg-runtime-sym-gc.c',
   'translate-all.c',
   'translator.c',
 ))

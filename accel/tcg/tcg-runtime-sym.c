@@ -675,8 +675,33 @@ void HELPER(sym_notify_block)(uint64_t block_id)
     _sym_notify_basic_block(block_id);
 }
 
+/*
+ * Garbage collection deferral.
+ *
+ * The TCG runtime emits gen_helper_sym_collect_garbage() at TB ends, but the
+ * actual sweep (erasing entries from the SymCC expression registry) is not
+ * safe to perform while any guest CPU is mid-TB on another host thread:
+ * those threads may hold raw SymExpr* in TCG-helper C locals across multiple
+ * runtime calls, and those locals are not in the GC's reachability set.
+ *
+ * The actual deferral logic (queueing an async_safe work item on the current
+ * CPU so the sweep runs from cpu_loop with start_exclusive) lives in
+ * accel/tcg/tcg-runtime-sym-gc.c. We dispatch through a hook pointer so this
+ * translation unit does not pull async_safe_run_on_cpu / current_cpu into
+ * its symbol closure — the unit test (tests/unit/check-sym-runtime) links
+ * against the per-target lib without the cpu_loop machinery, and a direct
+ * reference would cascade main.c.o etc. into its link.
+ */
+
+void (*sym_gc_request_hook)(void);
+
 void HELPER(sym_collect_garbage)(void)
 {
-    _sym_collect_garbage();
+    if (!_sym_collect_garbage_pending()) {
+        return;
+    }
+    if (sym_gc_request_hook) {
+        sym_gc_request_hook();
+    }
 }
 
