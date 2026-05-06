@@ -3979,6 +3979,24 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     CCOp orig_cc_op = dc->cc_op;
     target_ulong orig_pc_save = dc->pc_save;
 
+    /*
+     * SymQEMU diagnostic: when SYMCC_VERIFY_PATH_SAT=1, tag every Expr
+     * created during this instruction with its guest PC, so a poisoned
+     * expression can be walked back to the producing instruction(s). The
+     * helper itself is cheap (a thread_local store), but a TCG helper
+     * call per guest instruction is a 10–20× slowdown across the run, so
+     * gate emission on the same env var that turns on the diagnostic.
+     * Resolved once on first call, then a plain compare in the hot path.
+     */
+    static int sym_track_pc = -1; /* -1 = unresolved, 0 = off, 1 = on */
+    if (sym_track_pc < 0) {
+        const char *v = getenv("SYMCC_VERIFY_PATH_SAT");
+        sym_track_pc = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
+    if (sym_track_pc) {
+        gen_helper_sym_set_pc(tcg_constant_i64(dc->base.pc_next));
+    }
+
 #ifdef TARGET_VSYSCALL_PAGE
     /*
      * Detect entry into the vsyscall page and invoke the syscall.

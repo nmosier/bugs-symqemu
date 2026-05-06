@@ -705,3 +705,15 @@ void HELPER(sym_collect_garbage)(void)
     }
 }
 
+/*
+ * Stamp the current guest instruction's PC into the symbolic runtime so
+ * every Expr created by subsequent helpers gets tagged with it. Emitted
+ * once per instruction by the i386 translator. Lets diagnoseUnsatPath
+ * walk a poisoned expression tree and report the producing PC for every
+ * subexpression instead of the imprecise "TB start" we got before.
+ */
+void HELPER(sym_set_pc)(uint64_t pc)
+{
+    _sym_set_current_pc(pc);
+}
+
