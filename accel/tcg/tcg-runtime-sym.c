@@ -629,10 +629,27 @@ static void *sym_movcond_internal(CPUArchState *env,
 
     assert(_sym_bits_helper(condition_ext) == result_bits);
 
-    void *v1_masked = _sym_build_and(v1_expr, condition_ext);
-    void *v2_masked = _sym_build_and(v2_expr, condition_ext);
-
-    return _sym_build_xor(v1_masked, v2_masked);
+    /* tcg_gen_movcond semantics: result = cond ? v1 : v2. Standard
+     * bit-mask form using SExt(cond) as a 0/-1 mask:
+     *
+     *     result = v2 ^ ((v1 ^ v2) & m)
+     *
+     * - cond=1 (m=-1): v2 ^ (v1 ^ v2)     = v1
+     * - cond=0 (m=0):  v2 ^ 0             = v2
+     *
+     * The previous form `(v1 & m) ^ (v2 & m)` simplifies to
+     * `(v1 ^ v2) & m`, i.e. "cond ? (v1 ^ v2) : 0" — not a select
+     * at all. That was breaking every CMOVcc on a symbolic source:
+     * when the condition was false, the symbolic result collapsed
+     * to 0 instead of preserving v2, so any subsequent constraint
+     * on the cmov result was fed a value disjoint from what the
+     * concrete CPU produced. Caused stale-symbolic-value bugs that
+     * manifested as off-by-one address mismatches (e.g. cmova
+     * %edx,%eax inside a min(eax>>18, 2) clamp).
+     */
+    void *v1_xor_v2 = _sym_build_xor(v1_expr, v2_expr);
+    void *masked = _sym_build_and(v1_xor_v2, condition_ext);
+    return _sym_build_xor(v2_expr, masked);
 }
 
 void *HELPER(sym_movcond_i32)(CPUArchState *env,
