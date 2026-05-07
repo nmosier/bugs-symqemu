@@ -3580,6 +3580,13 @@ static void disas_insn_old(DisasContext *s, CPUState *cpu, int b)
             gen_update_eip_cur(s);
             translator_io_start(&s->base);
             gen_helper_rdtsc(tcg_env);
+            /* rdtsc writes EAX:EDX directly via env->regs. */
+            tcg_gen_op2(INDEX_op_mov_i64,
+                        tcgv_i64_arg(tcgv_tl_expr_num(cpu_regs[R_EAX])),
+                        tcgv_i64_arg(tcg_constant_i64(0)));
+            tcg_gen_op2(INDEX_op_mov_i64,
+                        tcgv_i64_arg(tcgv_tl_expr_num(cpu_regs[R_EDX])),
+                        tcgv_i64_arg(tcg_constant_i64(0)));
             gen_helper_rdpid(s->T0, tcg_env);
             gen_op_mov_reg_v(s, dflag, R_ECX, s->T0);
             break;

@@ -33,6 +33,31 @@
 #define TCG_TARGET_extract_tl_valid     TCG_TARGET_extract_i32_valid
 #endif
 
+/*
+ * SymQEMU: clear the symbolic shadow on a guest register.
+ *
+ * Used after helpers that write env->regs[N] directly (DIV, IDIV, CPUID,
+ * RDTSC, BCD instructions like AAA/AAS/DAA/DAS) without touching
+ * env->env_exprs[N]. Without this clear, the register retains its
+ * pre-helper symbolic shadow even though its concrete value has been
+ * replaced — every downstream op consumes a stale, contradictory
+ * symbolic value, producing path constraints that can't be satisfied
+ * by the actual input.
+ *
+ * Concretizing (NULL shadow) is the safe minimum: it loses the chance
+ * to symbolically reason about the helper's output, but prevents the
+ * pre-helper chain from leaking forward. Building proper symbolic
+ * div/cpuid/etc. expressions would be more precise but is a much
+ * larger change; the runtime already has _sym_build_signed_div etc.
+ * if/when someone wants to do that.
+ */
+static inline void gen_sym_concretize_reg(TCGv reg)
+{
+    tcg_gen_op2(INDEX_op_mov_i64,
+                tcgv_i64_arg(tcgv_tl_expr_num(reg)),
+                tcgv_i64_arg(tcg_constant_i64(0)));
+}
+
 #define MMX_OFFSET(reg)                        \
   ({ assert((reg) >= 0 && (reg) <= 7);         \
      offsetof(CPUX86State, fpregs[reg].mmx); })
@@ -1104,6 +1129,8 @@ static void gen_AAA(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_update_cc_op(s);
     gen_helper_aaa(tcg_env);
+    /* helper modifies env->regs[R_EAX] low 16 bits directly. */
+    gen_sym_concretize_reg(cpu_regs[R_EAX]);
     assume_cc_op(s, CC_OP_EFLAGS);
 }
 
@@ -1127,6 +1154,7 @@ static void gen_AAS(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_update_cc_op(s);
     gen_helper_aas(tcg_env);
+    gen_sym_concretize_reg(cpu_regs[R_EAX]);
     assume_cc_op(s, CC_OP_EFLAGS);
 }
 
@@ -1647,6 +1675,11 @@ static void gen_CPUID(DisasContext *s, X86DecodedInsn *decode)
     gen_update_cc_op(s);
     gen_update_eip_cur(s);
     gen_helper_cpuid(tcg_env);
+    /* helper writes EAX/EBX/ECX/EDX directly via env->regs. */
+    gen_sym_concretize_reg(cpu_regs[R_EAX]);
+    gen_sym_concretize_reg(cpu_regs[R_EBX]);
+    gen_sym_concretize_reg(cpu_regs[R_ECX]);
+    gen_sym_concretize_reg(cpu_regs[R_EDX]);
 }
 
 static void gen_CRC32(DisasContext *s, X86DecodedInsn *decode)
@@ -1698,6 +1731,7 @@ static void gen_DAA(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_update_cc_op(s);
     gen_helper_daa(tcg_env);
+    gen_sym_concretize_reg(cpu_regs[R_EAX]);
     assume_cc_op(s, CC_OP_EFLAGS);
 }
 
@@ -1705,6 +1739,7 @@ static void gen_DAS(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_update_cc_op(s);
     gen_helper_das(tcg_env);
+    gen_sym_concretize_reg(cpu_regs[R_EAX]);
     assume_cc_op(s, CC_OP_EFLAGS);
 }
 
@@ -1742,6 +1777,12 @@ static void gen_DIV(DisasContext *s, X86DecodedInsn *decode)
         gen_helper_divq_EAX(tcg_env, s->T0);
         break;
 #endif
+    }
+    /* helper writes env->regs[R_EAX] (and R_EDX for non-byte) directly,
+     * bypassing env_exprs. Concretize the destinations. */
+    gen_sym_concretize_reg(cpu_regs[R_EAX]);
+    if (ot != MO_8) {
+        gen_sym_concretize_reg(cpu_regs[R_EDX]);
     }
 }
 
@@ -1816,6 +1857,11 @@ static void gen_IDIV(DisasContext *s, X86DecodedInsn *decode)
         gen_helper_idivq_EAX(tcg_env, s->T0);
         break;
 #endif
+    }
+    /* See gen_DIV: helper writes env->regs[R_EAX/R_EDX] directly. */
+    gen_sym_concretize_reg(cpu_regs[R_EAX]);
+    if (ot != MO_8) {
+        gen_sym_concretize_reg(cpu_regs[R_EDX]);
     }
 }
 
@@ -3330,6 +3376,9 @@ static void gen_RDTSC(DisasContext *s, X86DecodedInsn *decode)
     gen_update_eip_cur(s);
     translator_io_start(&s->base);
     gen_helper_rdtsc(tcg_env);
+    /* rdtsc writes EAX:EDX directly via env->regs. */
+    gen_sym_concretize_reg(cpu_regs[R_EAX]);
+    gen_sym_concretize_reg(cpu_regs[R_EDX]);
 }
 
 static void gen_RDxxBASE(DisasContext *s, X86DecodedInsn *decode)
