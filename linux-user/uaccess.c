@@ -38,6 +38,9 @@ void unlock_user(void *host_ptr, abi_ulong guest_addr, ssize_t len)
     }
     if (len > 0) {
         memcpy(host_ptr_conv, host_ptr, len);
+        /* Concrete bytes just landed in guest memory; clear any stale
+         * symbolic shadow at the destination. */
+        _sym_write_memory((uint8_t *)host_ptr_conv, (size_t)len, NULL, true);
     }
     g_free(host_ptr);
 }
@@ -77,6 +80,11 @@ int copy_to_user(abi_ulong gaddr, void *hptr, ssize_t len)
 
     if (ghptr) {
         memcpy(ghptr, hptr, len);
+        /* SymQEMU: bulk concrete write to guest memory; clear stale
+         * symbolic shadow on the destination. */
+        if (len > 0) {
+            _sym_write_memory((uint8_t *)ghptr, (size_t)len, NULL, true);
+        }
         unlock_user(ghptr, gaddr, len);
     } else {
         ret = -TARGET_EFAULT;

@@ -222,6 +222,16 @@ static inline bool access_ok(CPUState *cpu, int type,
 #define PRAGMA_REENABLE_PACKED_WARNING
 #endif
 
+/*
+ * SymQEMU: every kernel->guest store via __put_user writes a concrete
+ * value (the kernel just computed it); clear any stale symbolic shadow
+ * at the destination so prior symbolic state on the same address
+ * (typically a stack slot reused across syscalls) doesn't leak into
+ * the guest's subsequent symbolic execution. Closes the entire class
+ * of stale-shadow bugs across host_to_target_* helpers (gettimeofday,
+ * clock_gettime, getrusage, stat, uname, getsockname, recvmsg, getdents,
+ * epoll_wait, poll revents, signal frames, etc).
+ */
 #define __put_user_e(x, hptr, e)                                            \
     do {                                                                    \
         PRAGMA_DISABLE_PACKED_WARNING;                                      \
@@ -230,6 +240,7 @@ static inline bool access_ok(CPUState *cpu, int type,
         __builtin_choose_expr(sizeof(*(hptr)) == 4, stl_##e##_p,            \
         __builtin_choose_expr(sizeof(*(hptr)) == 8, stq_##e##_p, abort))))  \
             ((hptr), (x)), (void)0);                                        \
+        _sym_write_memory((uint8_t *)(hptr), sizeof(*(hptr)), NULL, true);  \
         PRAGMA_REENABLE_PACKED_WARNING;                                     \
     } while (0)
 
