@@ -10,6 +10,10 @@
 #include "target_syscall.h"
 #include "accel/tcg/vcpu-state.h"
 
+#define SymExpr void *
+#include "RuntimeCommon.h"
+#undef SymExpr
+
 /*
  * This is the size of the host kernel's sigset_t, needed where we make
  * direct system calls that take a sigset_t pointer and a size.
@@ -330,7 +334,32 @@ void *lock_user(int type, abi_ulong guest_addr, ssize_t len, bool copy);
 static inline void unlock_user(void *host_ptr, abi_ulong guest_addr,
                                ssize_t len)
 {
-    /* no-op */
+    /*
+     * SymQEMU: when len > 0, the kernel just wrote concrete data into
+     * the guest's memory at host_ptr (e.g. gettimeofday/clock_gettime/
+     * read filling a user buffer via copy_to_user_*). Clear the symbolic
+     * shadow on that region so any pre-existing symbolic state
+     * (typically left over from a prior use of the same stack slot)
+     * doesn't leak into downstream symbolic computations.
+     *
+     * Without this, a chain like:
+     *
+     *     stack slot has shadow = Add(0x5b, LShr(...))   (from earlier)
+     *     gettimeofday() writes 0x6A1B5400 into the slot concretely
+     *     decoder reads slot, divides by 1000, multiplies by 1M, ...
+     *
+     * ends up asserting symbolic predicates against the stale shadow
+     * while the concrete CPU operates on the time value. Path
+     * constraints become inconsistent with reality, every check goes
+     * optimistic, and SYMCC_VERIFY_PATH_SAT eventually catches the
+     * contradiction.
+     *
+     * Convention: len > 0 = "kernel wrote, flush"; len == 0 = read-only,
+     * nothing to clear.
+     */
+    if (host_ptr != NULL && len > 0) {
+        _sym_write_memory((uint8_t *)host_ptr, (size_t)len, NULL, true);
+    }
 }
 #else
 void unlock_user(void *host_ptr, abi_ulong guest_addr, ssize_t len);
