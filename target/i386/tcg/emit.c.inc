@@ -1383,6 +1383,10 @@ static void gen_BSF(DisasContext *s, X86DecodedInsn *decode)
      * by passing the output as the value to return upon zero.
      */
     tcg_gen_ctz_tl(s->T0, s->T0, s->T1);
+    /* tcg_gen_ctz_tl emits only the concrete CTZ op — no symbolic helper.
+     * Concretize T0's shadow so downstream ops don't read a stale chain
+     * (see gen_BSR for the longer rationale). */
+    gen_sym_concretize_reg(s->T0);
 }
 
 /* Non-standard convention - on entry T0 is zero-extended input, T1 is the output.  */
@@ -1404,6 +1408,14 @@ static void gen_BSR(DisasContext *s, X86DecodedInsn *decode)
      */
     tcg_gen_xori_tl(s->T1, s->T1, TARGET_LONG_BITS - 1);
     tcg_gen_clz_tl(s->T0, s->T0, s->T1);
+    /* tcg_gen_clz_tl emits only the concrete CLZ op — no symbolic helper.
+     * That leaves T0's shadow at whatever it held before the clz (the
+     * source operand's chain). The next xori would then be called with
+     * a stale T0 shadow that doesn't reflect the clz's transformation,
+     * triggering false STALE-SHADOW reports in downstream ops. Mark T0
+     * concrete after the clz; the bit-scan result is a simple numeric
+     * position and rarely benefits from symbolic tracking anyway. */
+    gen_sym_concretize_reg(s->T0);
     tcg_gen_xori_tl(s->T0, s->T0, TARGET_LONG_BITS - 1);
 }
 
@@ -1576,6 +1588,8 @@ static void gen_CMPccXADD(DisasContext *s, X86DecodedInsn *decode)
     case JCC_P:
         tcg_gen_ext8u_tl(s->tmp0, s->T0);
         tcg_gen_ctpop_tl(s->tmp0, s->tmp0);
+        /* ctpop has no symbolic helper — concretize. */
+        gen_sym_concretize_reg(s->tmp0);
         cmp_lhs = s->tmp0, cmp_rhs = tcg_constant_tl(1);
         break;
 
@@ -2292,6 +2306,8 @@ static void gen_LZCNT(DisasContext *s, X86DecodedInsn *decode)
      * we expect to find at the top.
      */
     tcg_gen_clzi_tl(s->T0, s->T0, TARGET_LONG_BITS);
+    /* clzi has no symbolic helper — concretize before the subsequent op. */
+    gen_sym_concretize_reg(s->T0);
     tcg_gen_subi_tl(s->T0, s->T0, TARGET_LONG_BITS - (8 << ot));
 }
 
@@ -2861,6 +2877,8 @@ static void gen_POPCNT(DisasContext *s, X86DecodedInsn *decode)
 
     tcg_gen_mov_tl(decode->cc_dst, s->T0);
     tcg_gen_ctpop_tl(s->T0, s->T0);
+    /* ctpop has no symbolic helper — concretize. */
+    gen_sym_concretize_reg(s->T0);
 }
 
 static void gen_POPF(DisasContext *s, X86DecodedInsn *decode)
@@ -3959,6 +3977,8 @@ static void gen_TZCNT(DisasContext *s, X86DecodedInsn *decode)
 
     /* A zero input returns the operand size.  */
     tcg_gen_ctzi_tl(s->T0, s->T0, 8 << ot);
+    /* ctzi has no symbolic helper — concretize. */
+    gen_sym_concretize_reg(s->T0);
 }
 
 static void gen_UD(DisasContext *s, X86DecodedInsn *decode)
