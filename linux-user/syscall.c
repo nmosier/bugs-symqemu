@@ -1095,6 +1095,7 @@ static inline abi_long copy_to_user_timeval(abi_ulong target_tv_addr,
     __put_user(tv->tv_sec, &target_tv->tv_sec);
     __put_user(tv->tv_usec, &target_tv->tv_usec);
 
+    _sym_write_memory((uint8_t *)target_tv, sizeof(*target_tv), NULL, true);
     unlock_user_struct(target_tv, target_tv_addr, 1);
 
     return 0;
@@ -1131,6 +1132,7 @@ static inline abi_long copy_to_user_timeval64(abi_ulong target_tv_addr,
     __put_user(tv->tv_sec, &target_tv->tv_sec);
     __put_user(tv->tv_usec, &target_tv->tv_usec);
 
+    _sym_write_memory((uint8_t *)target_tv, sizeof(*target_tv), NULL, true);
     unlock_user_struct(target_tv, target_tv_addr, 1);
 
     return 0;
@@ -1198,6 +1200,7 @@ static inline abi_long host_to_target_timespec(abi_ulong target_addr,
     }
     __put_user(host_ts->tv_sec, &target_ts->tv_sec);
     __put_user(host_ts->tv_nsec, &target_ts->tv_nsec);
+    _sym_write_memory((uint8_t *)target_ts, sizeof(*target_ts), NULL, true);
     unlock_user_struct(target_ts, target_addr, 1);
     return 0;
 }
@@ -1212,6 +1215,7 @@ static inline abi_long host_to_target_timespec64(abi_ulong target_addr,
     }
     __put_user(host_ts->tv_sec, &target_ts->tv_sec);
     __put_user(host_ts->tv_nsec, &target_ts->tv_nsec);
+    _sym_write_memory((uint8_t *)target_ts, sizeof(*target_ts), NULL, true);
     unlock_user_struct(target_ts, target_addr, 1);
     return 0;
 }
