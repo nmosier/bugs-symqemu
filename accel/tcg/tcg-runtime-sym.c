@@ -48,6 +48,16 @@
         return NULL;                                                           \
     }                                                                          \
                                                                                \
+    /* SymQEMU diagnostic: validate non-NULL operand shadows against the       \
+     * concrete operand values BEFORE substituting NULLs with concrete         \
+     * constants. Catches register-side stale shadow at the first binop. */    \
+    if (arg1_expr != NULL)                                                     \
+        _sym_check_operand_consistency(arg1, arg1_expr,                        \
+                                       _sym_get_current_pc(), "binop arg1"); \
+    if (arg2_expr != NULL)                                                     \
+        _sym_check_operand_consistency(arg2, arg2_expr,                        \
+                                       _sym_get_current_pc(), "binop arg2"); \
+                                                                               \
     if (arg1_expr == NULL) {                                                   \
         arg1_expr = _sym_build_integer(arg1, _sym_bits_helper(arg2_expr));     \
     }                                                                          \
@@ -305,10 +315,14 @@ static void *sym_load_guest_internal(CPUArchState *env,
             _sym_build_equal(
                 addr_expr,
                 _sym_build_integer(addr, _sym_bits_helper(addr_expr))),
-            true, get_pc(env));
+            true, sym_constraint_pc(env));
 
     void *host_addr = tlb_vaddr_to_host(env, addr, MMU_DATA_LOAD, mmu_idx);
     void *memory_expr = _sym_read_memory((uint8_t*)host_addr, load_length, true);
+
+    /* Diagnostic: catch stale shadow at the load site. */
+    _sym_check_load_consistency((uint8_t*)host_addr, (size_t)load_length,
+                                memory_expr, sym_constraint_pc(env));
 
     if (load_length == result_length || memory_expr == NULL)
         return memory_expr;
@@ -341,7 +355,13 @@ static void sym_store_guest_internal(CPUArchState *env,
             _sym_build_equal(
                 addr_expr,
                 _sym_build_integer(addr, _sym_bits_helper(addr_expr))),
-            true, get_pc(env));
+            true, sym_constraint_pc(env));
+
+    /* Diagnostic: catch stale register shadow at the moment a store
+     * propagates it to memory. Fires earlier than the consumer-side ops
+     * check. */
+    _sym_check_store_consistency(value, value_expr, (size_t)length,
+                                 sym_constraint_pc(env));
 
     void *host_addr = tlb_vaddr_to_host(env, addr, MMU_DATA_STORE, mmu_idx);
     _sym_write_memory((uint8_t*)host_addr, length, value_expr, true);
@@ -370,6 +390,11 @@ static void *sym_load_host_internal(void *addr, uint64_t offset,
 {
     void *memory_expr = _sym_read_memory(
         (uint8_t*)addr + offset, load_length, true);
+
+    /* Diagnostic: catch stale shadow on host-side loads (FPU/SSE helpers,
+     * env-state reads inside helper functions, etc). */
+    _sym_check_load_consistency((uint8_t*)addr + offset, (size_t)load_length,
+                                memory_expr, _sym_get_current_pc());
 
     if (load_length == result_length || memory_expr == NULL)
         return memory_expr;
@@ -572,7 +597,8 @@ static void *sym_setcond_internal(CPUArchState *env,
 {
     BINARY_HELPER_ENSURE_EXPRESSIONS;
 
-    void *condition_symbol = build_and_push_path_constraint(env, arg1_expr, arg2_expr, comparison_operator, is_taken);
+    void *condition_symbol = build_and_push_path_constraint_with_concrete(
+            env, arg1, arg1_expr, arg2, arg2_expr, comparison_operator, result_bits);
 
     assert(result_bits > 1);
     return _sym_build_zext(_sym_build_bool_to_bit(condition_symbol),
@@ -609,6 +635,34 @@ static void *sym_movcond_internal(CPUArchState *env,
         return NULL;
     }
 
+    /* SymQEMU diagnostic: trace movcond invocations to identify which PCs
+     * actually fire the helper. */
+    {
+        static int trace = -1;
+        if (trace < 0) {
+            const char *v = getenv("SYMCC_TRACE_MOVCOND");
+            trace = (v && v[0] && v[0] != '0') ? 1 : 0;
+        }
+        if (trace) {
+            fprintf(stderr, "[movcond-trace] pc=0x%lx cond=%d is_taken=%lu "
+                    "c1=0x%lx c1e=%p c2=0x%lx c2e=%p v1=0x%lx v1e=%p v2=0x%lx v2e=%p\n",
+                    (unsigned long)_sym_get_current_pc(),
+                    comparison_operator, (unsigned long)is_taken,
+                    (unsigned long)c1, c1_expr, (unsigned long)c2, c2_expr,
+                    (unsigned long)v1, v1_expr, (unsigned long)v2, v2_expr);
+        }
+    }
+
+    /* SymQEMU diagnostic: validate non-NULL operand shadows against concrete. */
+    if (c1_expr != NULL)
+        _sym_check_operand_consistency(c1, c1_expr, _sym_get_current_pc(), "movcond c1");
+    if (c2_expr != NULL)
+        _sym_check_operand_consistency(c2, c2_expr, _sym_get_current_pc(), "movcond c2");
+    if (v1_expr != NULL)
+        _sym_check_operand_consistency(v1, v1_expr, _sym_get_current_pc(), "movcond v1");
+    if (v2_expr != NULL)
+        _sym_check_operand_consistency(v2, v2_expr, _sym_get_current_pc(), "movcond v2");
+
     /* All operands have the same width (result_bits). Don't try to read it from
      * a sibling expression — any of c1/c2 may be NULL when only v1 or v2 is
      * symbolic. */
@@ -622,7 +676,8 @@ static void *sym_movcond_internal(CPUArchState *env,
     assert(_sym_bits_helper(v1_expr) == result_bits);
     assert(_sym_bits_helper(v2_expr) == result_bits);
 
-    void *condition_symbol = build_and_push_path_constraint(env, c1_expr, c2_expr, comparison_operator, is_taken);
+    void *condition_symbol = build_and_push_path_constraint_with_concrete(
+            env, c1, c1_expr, c2, c2_expr, comparison_operator, result_bits);
 
     void *condition_ext = _sym_build_sext(_sym_build_bool_to_bit(condition_symbol),
                                           result_bits - 1);
@@ -649,7 +704,21 @@ static void *sym_movcond_internal(CPUArchState *env,
      */
     void *v1_xor_v2 = _sym_build_xor(v1_expr, v2_expr);
     void *masked = _sym_build_and(v1_xor_v2, condition_ext);
-    return _sym_build_xor(v2_expr, masked);
+    void *result = _sym_build_xor(v2_expr, masked);
+
+    {
+        static int trace = -1;
+        if (trace < 0) {
+            const char *v = getenv("SYMCC_TRACE_MOVCOND");
+            trace = (v && v[0] && v[0] != '0') ? 1 : 0;
+        }
+        if (trace) {
+            fprintf(stderr, "[movcond-trace-out] pc=0x%lx result=%p\n",
+                    (unsigned long)_sym_get_current_pc(), result);
+        }
+    }
+
+    return result;
 }
 
 void *HELPER(sym_movcond_i32)(CPUArchState *env,
