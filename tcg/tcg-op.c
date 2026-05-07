@@ -1331,23 +1331,21 @@ void tcg_gen_movcond_i32(TCGCond cond, TCGv_i32 ret, TCGv_i32 c1,
         TCGv_i32 cond_result_temp = tcg_temp_new_i32();
         tcg_gen_setcond_i32(cond, cond_result_temp, c1, c2);
 
-        /* Perform a movcond on the symbolic expressions, using the same
-         * condition (but extended to 64 bits) */
-        TCGv_i64 c1_tmp = tcg_temp_new_i64();
-        TCGv_i64 c2_tmp = tcg_temp_new_i64();
-        tcg_gen_op2(INDEX_op_extu_i32_i64,
-                    tcgv_i64_arg(c1_tmp), tcgv_i32_arg(c1));
-        tcg_gen_op2(INDEX_op_extu_i32_i64,
-                    tcgv_i64_arg(c2_tmp), tcgv_i32_arg(c2));
-        tcg_gen_op6i_i64(INDEX_op_movcond_i64,
-                         tcgv_i32_expr_num(ret),
-                         c1_tmp, c2_tmp,
-                         tcgv_i32_expr_num(v1),
-                         tcgv_i32_expr_num(v2),
-                         cond);
-        tcg_temp_free_i64(c1_tmp);
-        tcg_temp_free_i64(c2_tmp);
-
+        /* Note: the previous code emitted an INDEX_op_movcond_i64 here on
+         * the shadow temps (selecting v1's or v2's shadow into ret's
+         * shadow based on the concrete cond). That was harmful when
+         * v2 == ret (the universal case for x86 cmov, where dest==v2):
+         * step-2's movcond_i64 overwrote v2's shadow temp with v1's
+         * shadow when cond was concretely true, and the helper that
+         * runs next read v2_expr from the shadow temp — getting the
+         * just-overwritten v1's shadow rather than the original v2's
+         * shadow. The helper's bit-mask formula then collapsed (v1==v2
+         * via the same handle), producing a result whose concrete-input
+         * eval equals v1's eval — disjoint from concrete v2.
+         *
+         * The movcond_i64 was redundant anyway: the symbolic helper
+         * directly computes the correct shadow via the standard
+         * `v2 ^ ((v1 ^ v2) & m)` bit-mask formula. Drop it. */
         gen_helper_sym_movcond_i32(
                 tcgv_i32_expr(ret), tcg_env,
                 c1, tcgv_i32_expr(c1),
@@ -3339,8 +3337,11 @@ void tcg_gen_movcond_i64(TCGCond cond, TCGv_i64 ret, TCGv_i64 c1,
         tcg_gen_mov_i64(ret, v2);
     } else if (TCG_TARGET_REG_BITS == 64) {
         /* Compute the concrete cond result so the symbolic helper gets
-         * the correct is_taken (was previously passing `ret` whose value
-         * is the cmov destination's OLD value, not the cond result). */
+         * the correct is_taken. (The i64 path here doesn't have an
+         * INDEX_op_movcond_i64 on shadow temps the way the i32 path
+         * historically did, so there's no v2-shadow-corruption issue
+         * to worry about — the helper alone produces the symbolic
+         * shadow.) */
         TCGv_i64 cond_result_temp = tcg_temp_new_i64();
         tcg_gen_op4i_i64(INDEX_op_setcond_i64,
                          cond_result_temp, c1, c2, cond);
