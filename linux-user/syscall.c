@@ -359,7 +359,10 @@ _syscall3(int, sys_sched_getaffinity, pid_t, pid, unsigned int, len,
 #define __NR_sys_sched_setaffinity __NR_sched_setaffinity
 _syscall3(int, sys_sched_setaffinity, pid_t, pid, unsigned int, len,
           unsigned long *, user_mask_ptr);
-/* sched_attr is not defined in glibc */
+/* sched_attr is not defined in glibc, but newer kernel headers
+ * (linux/sched/types.h, pulled in transitively via <sched.h>) do
+ * define it. Avoid a redefinition in that case. */
+#ifndef SCHED_ATTR_SIZE_VER0
 struct sched_attr {
     uint32_t size;
     uint32_t sched_policy;
@@ -372,6 +375,7 @@ struct sched_attr {
     uint32_t sched_util_min;
     uint32_t sched_util_max;
 };
+#endif
 #define __NR_sys_sched_getattr __NR_sched_getattr
 _syscall4(int, sys_sched_getattr, pid_t, pid, struct sched_attr *, attr,
           unsigned int, size, unsigned int, flags);
@@ -12824,20 +12828,36 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
 
 #ifdef TARGET_NR_set_robust_list
     case TARGET_NR_set_robust_list:
-    case TARGET_NR_get_robust_list:
-        /* The ABI for supporting robust futexes has userspace pass
-         * the kernel a pointer to a linked list which is updated by
-         * userspace after the syscall; the list is walked by the kernel
-         * when the thread exits. Since the linked list in QEMU guest
-         * memory isn't a valid linked list for the host and we have
-         * no way to reliably intercept the thread-death event, we can't
-         * support these. Silently return ENOSYS so that guest userspace
-         * falls back to a non-robust futex implementation (which should
-         * be OK except in the corner case of the guest crashing while
-         * holding a mutex that is shared with another process via
-         * shared memory).
+        /*
+         * We don't actually walk the robust list on thread exit (we have
+         * no reliable way to intercept that event), but we remember the
+         * head and len so that get_robust_list() can return them. This
+         * is enough for guest libc implementations that just round-trip
+         * the values through the kernel.
          */
-        return -TARGET_ENOSYS;
+        {
+            TaskState *ts = get_task_state(cpu);
+            ts->robust_list_head = arg1;
+            ts->robust_list_len = arg2;
+            return 0;
+        }
+#endif
+
+#ifdef TARGET_NR_get_robust_list
+    case TARGET_NR_get_robust_list:
+        {
+            TaskState *ts = get_task_state(cpu);
+            if (arg1 != 0 && arg1 != ts->ts_tid) {
+                return -TARGET_ESRCH;
+            }
+            if (put_user_ual(ts->robust_list_head, arg2)) {
+                return -TARGET_EFAULT;
+            }
+            if (put_user_ual(ts->robust_list_len, arg3)) {
+                return -TARGET_EFAULT;
+            }
+            return 0;
+        }
 #endif
 
 #if defined(TARGET_NR_utimensat)

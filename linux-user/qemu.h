@@ -163,6 +163,14 @@ struct TaskState {
 
     /* Start time of task after system boot in clock ticks */
     uint64_t start_boottime;
+
+    /*
+     * Robust futex list head and length as last passed to set_robust_list.
+     * QEMU does not actually walk this list on thread exit; we only store
+     * the values so that get_robust_list() can return them unchanged.
+     */
+    abi_ulong robust_list_head;
+    abi_ulong robust_list_len;
 };
 
 abi_long do_brk(abi_ulong new_brk);
